@@ -126,6 +126,27 @@ void SSD1306_DrawString(uint8_t x, uint8_t page, const char *s)
     }
 }
 
+void SSD1306_DrawStringScaled(uint8_t x, uint8_t y, const char *s, uint8_t scale)
+{
+    // Кожен піксель шрифту малюємо квадратом scale x scale.
+    // Тут символ може стояти на будь-якій висоті, тому працюємо через DrawPixel.
+    while (*s && x + 5 * scale <= SSD1306_WIDTH)
+    {
+        char c = *s++;
+        if (c < 0x20 || c > 0x7E)
+            c = '?';
+
+        const uint8_t *glyph = font5x7[c - 0x20];
+        for (uint8_t col = 0; col < 5; col++)            // 5 стовпчиків символу
+            for (uint8_t row = 0; row < 7; row++)        // 7 пікселів у стовпчику
+                for (uint8_t dx = 0; dx < scale; dx++)   // "розтягуємо" піксель по X
+                    for (uint8_t dy = 0; dy < scale; dy++) // і по Y
+                        SSD1306_DrawPixel(x + col * scale + dx, y + row * scale + dy,
+                                          glyph[col] & (1 << row));
+        x += 6 * scale;                                  // символ + проміжок
+    }
+}
+
 HAL_StatusTypeDef SSD1306_Update(void)
 {
     // Ставимо "курсор" дисплея на початок: стовпці 0..127, сторінки 0..7

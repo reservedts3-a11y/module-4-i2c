@@ -16,6 +16,8 @@ HAL_StatusTypeDef SSD1306_Init(I2C_HandleTypeDef *hi2c);
 void SSD1306_Clear(void);                                   // очистити буфер (все чорне)
 void SSD1306_DrawPixel(uint8_t x, uint8_t y, uint8_t on);   // одна точка
 void SSD1306_DrawString(uint8_t x, uint8_t page, const char *s); // текст 5x7, page = рядок 0..7
+// Текст, збільшений у scale разів (2 = 10x14 пікселів на символ). y — у пікселях, не в page.
+void SSD1306_DrawStringScaled(uint8_t x, uint8_t y, const char *s, uint8_t scale);
 
 // Відправити весь буфер на екран одним шматком (крок 9 плану).
 HAL_StatusTypeDef SSD1306_Update(void);

@@ -1,20 +1,16 @@
-// Модуль 4.2 — I2C на STM32F411 + OLED SSD1306.
-// 1) Сканер: перебираємо адреси 1..127 і запам'ятовуємо, хто відповів.
-// 2) Запускаємо дисплей за планом (PLAN.md) і виводимо на нього:
-//    скільки пристроїв знайдено, їхні адреси і лічильник секунд.
-// Світлодіод PC13: блимає 1 раз на секунду = все працює,
-//                  часто блимає = дисплей не відповів.
+// Модуль 4.3 — I2C-годинник: STM32F411 + OLED SSD1306 + RTC DS1307.
+// Час і дата читаються з DS1307 і показуються на екрані:
+//   15:33:59           (великим шрифтом)
+//   Sat 14.02.2026
+// Світлодіод PC13 міняє стан щосекунди = все працює,
+//                 часто блимає = дисплей не відповів.
 
 #include "stm32f4xx_hal.h"
 #include "ssd1306.h"
+#include "ds1307.h"
 #include <stdio.h>
 
 I2C_HandleTypeDef hi2c1;      // "ручка" (handle) шини I2C1 — через неї HAL працює з шиною
-
-// Знайдені адреси. volatile — щоб компілятор не викинув масив,
-// і його можна було подивитись у дебагері (вкладка Variables).
-volatile uint8_t found_addr[16];
-volatile uint8_t found_count = 0;
 
 // ---------- Тактування ----------
 // Працюємо від внутрішнього генератора HSI 16 МГц — найпростіший варіант,
@@ -147,25 +143,58 @@ static void I2C1_Init(void)
     HAL_I2C_Init(&hi2c1);
 }
 
-// ---------- Сканер ----------
-static void I2C_Scan(void)
-{
-    found_count = 0;
+// ---------- Годинник ----------
+static const char *const WDAY[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
 
-    for (uint8_t addr = 1; addr < 128; addr++)
+static uint8_t rtc_ok = 0;     // 1 = DS1307 відповідає
+
+// Запустити DS1307. Якщо годинник стояв (немає батарейки / перше ввімкнення) —
+// встановити час, коли прошивку було скомпільовано.
+static void Clock_Init(void)
+{
+    uint8_t was_stopped;
+    rtc_ok = (DS1307_Init(&hi2c1, &was_stopped) == HAL_OK);
+
+    if (rtc_ok && was_stopped)
     {
-        // HAL хоче адресу вже зсунуту вліво на 1 біт (місце під біт R/W).
-        // Тому 0x3C передаємо як 0x78 — та сама адреса, просто "8-бітний" запис.
-        // IsDeviceReady шле START + адресу і чекає ACK. 2 спроби, таймаут 10 мс.
-        if (HAL_I2C_IsDeviceReady(&hi2c1, (uint16_t)(addr << 1), 2, 10) == HAL_OK)
-        {
-            if (found_count < sizeof(found_addr))
-            {
-                found_addr[found_count] = addr;        // запам'ятовуємо, хто відповів
-            }
-            found_count++;
-        }
+        DS1307_Time t;
+        DS1307_TimeFromBuild(&t);   // відстає на кілька секунд — стільки триває заливка
+        DS1307_SetTime(&t);
     }
+}
+
+// Прочитати поточний час. Повертає 1, якщо вдалося.
+static uint8_t Clock_Read(DS1307_Time *t)
+{
+    rtc_ok = (DS1307_GetTime(t) == HAL_OK);
+    return rtc_ok;
+}
+
+// Намалювати кадр з часом і датою та відправити його на екран
+static void Display_ShowTime(const DS1307_Time *t)
+{
+    char line[22];                                     // 21 символ у рядку (128 / 6) + '\0'
+
+    SSD1306_Clear();
+
+    if (!rtc_ok)
+    {
+        SSD1306_DrawString(0, 2, "RTC DS1307 (0x68)");
+        SSD1306_DrawString(0, 3, "not responding");
+        SSD1306_Update();
+        return;
+    }
+
+    // Час: 8 символів x 12 пікселів (шрифт x2) = 96 пікселів → по центру: (128 - 96) / 2 = 16
+    snprintf(line, sizeof(line), "%02u:%02u:%02u", t->hour, t->min, t->sec);
+    SSD1306_DrawStringScaled(16, 12, line, 2);
+
+    // Дата: "Sat 14.02.2026" = 14 символів x 6 = 84 пікселі → x = (128 - 84) / 2 = 22
+    snprintf(line, sizeof(line), "%s %02u.%02u.%04u",
+             WDAY[t->wday % 7], t->day, t->month, t->year);
+    SSD1306_DrawString(22, 5, line);                   // page 5 = пікселі 40..47
+
+    SSD1306_Update();
 }
 
 int main(void)
@@ -177,8 +206,6 @@ int main(void)
 
     HAL_Delay(100);            // даємо модулям прокинутись після подачі живлення
 
-    I2C_Scan();                // хто є на шині?
-
     if (SSD1306_Init(&hi2c1) != HAL_OK)
     {
         // Дисплей не відповів — сигналимо частим миганням і далі не йдемо
@@ -189,41 +216,40 @@ int main(void)
         }
     }
 
-    char line[22];             // 21 символ у рядку (128 / 6) + '\0'
-    uint32_t seconds = 0;
+    Clock_Init();
+
+    DS1307_Time now = {0};
+    uint8_t last_sec = 0xFF;   // 0xFF = "ще нічого не показували"
 
     while (1)
     {
-        // Якщо модуль I2C "застряг" (BUSY), відновлюємо шину, I2C і дисплей
+        // Якщо модуль I2C "застряг" (BUSY), відновлюємо шину, I2C, дисплей і RTC
         if (__HAL_I2C_GET_FLAG(&hi2c1, I2C_FLAG_BUSY))
         {
             HAL_I2C_DeInit(&hi2c1);
             I2C1_Init();
             SSD1306_Init(&hi2c1);
+            Clock_Init();
         }
 
-        SSD1306_Clear();                               // малюємо кадр з нуля
-
-        SSD1306_DrawString(0, 0, "STM32F411 + SSD1306"); // page 0 = верхній рядок
-        SSD1306_DrawString(0, 1, "-------------------");
-
-        snprintf(line, sizeof(line), "I2C found: %u", found_count);
-        SSD1306_DrawString(0, 2, line);
-
-        // Адреси знайдених пристроїв, по 4 в рядок: "0x3C 0x50 ..."
-        for (uint8_t i = 0; i < found_count && i < 8; i++)
+        // Опитуємо RTC 10 разів на секунду, а екран перемальовуємо лише тоді,
+        // коли змінилась секунда. Так оновлення точно не рідше 1 разу на секунду
+        // і без зайвих передач по I2C (кадр = 1 КБ, ~95 мс на 100 кГц).
+        if (!Clock_Read(&now))
         {
-            snprintf(line, sizeof(line), "0x%02X", found_addr[i]);
-            SSD1306_DrawString((i % 4) * 30, 3 + i / 4, line);
+            Display_ShowTime(&now);                    // покаже "not responding"
+            HAL_Delay(500);
+            Clock_Init();                              // спробувати підключитись знову
+            continue;
         }
 
-        snprintf(line, sizeof(line), "Uptime: %lu s", (unsigned long)seconds);
-        SSD1306_DrawString(0, 6, line);
+        if (now.sec != last_sec)
+        {
+            last_sec = now.sec;
+            Display_ShowTime(&now);
+            HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_13);    // "серцебиття" — раз на секунду
+        }
 
-        SSD1306_Update();                              // відправити кадр на екран
-
-        HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_13);        // "серцебиття": LED міняє стан щосекунди
-        HAL_Delay(1000);
-        seconds++;
+        HAL_Delay(100);
     }
 }
