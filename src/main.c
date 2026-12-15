@@ -1,7 +1,10 @@
 // Модуль 4.3 — I2C-годинник: STM32F411 + OLED SSD1306 + RTC DS1307.
-// Час і дата читаються з DS1307 і показуються на екрані:
-//   15:33:59           (великим шрифтом)
-//   Sat 14.02.2026
+// Екран у стилі Casio:
+//    Sat 14.02.2026        ← дата, звичайний шрифт
+//    15:33 59              ← години і хвилини великим жирним, секунди менші
+//    [██████░░░░░░░░]      ← прогресбар секунд
+//    IRQ 1Hz / polling     ← як STM дізнається про нову секунду
+// Нова секунда: переривання від виходу SQ годинника (B0), а без дроту SQ — опитування.
 // Світлодіод PC13 міняє стан щосекунди = все працює,
 //                 часто блимає = дисплей не відповів.
 
@@ -143,13 +146,52 @@ static void I2C1_Init(void)
     HAL_I2C_Init(&hi2c1);
 }
 
+// ---------- Сигнал "нова секунда" від RTC (SQW 1 Гц) ----------
+// DS1307 видає на вихід SQ меандр 1 Гц. Підключаємо його до B0 і ловимо перериванням:
+// STM не треба постійно питати RTC "котра година?" — RTC сам "стукає" щосекунди.
+// volatile — змінні змінюються в перериванні, компілятор не повинен їх "кешувати".
+static volatile uint8_t sqw_tick = 0;      // 1 = прийшов сигнал нової секунди
+static volatile uint8_t sqw_seen = 0;      // 1 = переривання працює (дріт SQ підключений)
+
+static void SQW_Init(void)
+{
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+
+    GPIO_InitTypeDef g = {0};
+    g.Pin = GPIO_PIN_0;                    // B0 ← SQ з плати RTC
+    g.Mode = GPIO_MODE_IT_FALLING;         // переривання на спаді 1 → 0
+    g.Pull = GPIO_PULLUP;                  // вихід SQ — open-drain, без підтяжки не буде "1"
+    HAL_GPIO_Init(GPIOB, &g);
+
+    HAL_NVIC_SetPriority(EXTI0_IRQn, 2, 0);  // EXTI0 = лінія переривань для пінів Px0
+    HAL_NVIC_EnableIRQ(EXTI0_IRQn);          // дозволити це переривання в ядрі
+}
+
+// Обробник переривання (назва фіксована — з таблиці векторів).
+// HAL сам скидає прапорець і викликає HAL_GPIO_EXTI_Callback.
+void EXTI0_IRQHandler(void)
+{
+    HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_0);
+}
+
+void HAL_GPIO_EXTI_Callback(uint16_t pin)
+{
+    if (pin == GPIO_PIN_0)
+    {
+        // У перериванні — мінімум роботи: лише ставимо прапорці.
+        // I2C і малювання тут НЕ робимо: вони довгі, а переривання має бути коротким.
+        sqw_tick = 1;
+        sqw_seen = 1;
+    }
+}
+
 // ---------- Годинник ----------
 static const char *const WDAY[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
 
 static uint8_t rtc_ok = 0;     // 1 = DS1307 відповідає
 
 // Запустити DS1307. Якщо годинник стояв (немає батарейки / перше ввімкнення) —
-// встановити час, коли прошивку було скомпільовано.
+// встановити час, коли прошивку було скомпільовано. І ввімкнути SQW 1 Гц.
 static void Clock_Init(void)
 {
     uint8_t was_stopped;
@@ -161,6 +203,8 @@ static void Clock_Init(void)
         DS1307_TimeFromBuild(&t);   // відстає на кілька секунд — стільки триває заливка
         DS1307_SetTime(&t);
     }
+    if (rtc_ok)
+        DS1307_EnableSQW1Hz();
 }
 
 // Прочитати поточний час. Повертає 1, якщо вдалося.
@@ -185,14 +229,26 @@ static void Display_ShowTime(const DS1307_Time *t)
         return;
     }
 
-    // Час: 8 символів x 12 пікселів (шрифт x2) = 96 пікселів → по центру: (128 - 96) / 2 = 16
-    snprintf(line, sizeof(line), "%02u:%02u:%02u", t->hour, t->min, t->sec);
-    SSD1306_DrawStringScaled(16, 12, line, 2);
-
-    // Дата: "Sat 14.02.2026" = 14 символів x 6 = 84 пікселі → x = (128 - 84) / 2 = 22
+    // 1) Дата зверху: "Sat 14.02.2026" = 14 символів x 6 = 84 пікселі → x = (128 - 84) / 2 = 22
     snprintf(line, sizeof(line), "%s %02u.%02u.%04u",
              WDAY[t->wday % 7], t->day, t->month, t->year);
-    SSD1306_DrawString(22, 5, line);                   // page 5 = пікселі 40..47
+    SSD1306_DrawString(22, 0, line);                   // page 0 = пікселі 0..7
+
+    // 2) Години і хвилини: шрифт x3 жирний. Символ 18 пікселів, "15:33" ≈ 88 пікселів, висота 21.
+    snprintf(line, sizeof(line), "%02u:%02u", t->hour, t->min);
+    SSD1306_DrawStringBold(2, 13, line, 3);
+
+    // 3) Секунди: шрифт x2 (висота 14), вирівняні по низу великих цифр: 13 + 21 - 14 = 20
+    snprintf(line, sizeof(line), "%02u", t->sec);
+    SSD1306_DrawStringScaled(98, 20, line, 2);
+
+    // 4) Прогресбар секунд: рамка на всю ширину, заповнення пропорційно секундам.
+    //    Всередині рамки 124 пікселі: 59 с → 124, 30 с → 63, 0 с → 0.
+    SSD1306_DrawRect(0, 42, 128, 8);
+    SSD1306_FillRect(2, 44, (uint8_t)(t->sec * 124 / 59), 4);
+
+    // 5) Як STM дізнається про нову секунду
+    SSD1306_DrawString(0, 7, sqw_seen ? "SQW: IRQ 1Hz" : "SQW: polling");
 
     SSD1306_Update();
 }
@@ -200,9 +256,11 @@ static void Display_ShowTime(const DS1307_Time *t)
 int main(void)
 {
     HAL_Init();                // базова ініціалізація HAL + SysTick
+    HAL_DBGMCU_EnableDBGSleepMode(); // дозволити ST-Link читати пам'ять, поки ядро "спить" у __WFI()
     SystemClock_Config();      // частота ядра 16 МГц
     LED_Init();
     I2C1_Init();
+    SQW_Init();
 
     HAL_Delay(100);            // даємо модулям прокинутись після подачі живлення
 
@@ -220,6 +278,7 @@ int main(void)
 
     DS1307_Time now = {0};
     uint8_t last_sec = 0xFF;   // 0xFF = "ще нічого не показували"
+    uint32_t next_poll = 0;    // коли наступного разу читати RTC (у мілісекундах HAL_GetTick)
 
     while (1)
     {
@@ -232,24 +291,36 @@ int main(void)
             Clock_Init();
         }
 
-        // Опитуємо RTC 10 разів на секунду, а екран перемальовуємо лише тоді,
-        // коли змінилась секунда. Так оновлення точно не рідше 1 разу на секунду
-        // і без зайвих передач по I2C (кадр = 1 КБ, ~95 мс на 100 кГц).
-        if (!Clock_Read(&now))
+        // Читаємо RTC, коли: прийшло переривання SQW, або настав час опитування.
+        // (int32_t)(a - b) >= 0 — порівняння часу, яке не ламається при переповненні лічильника
+        if (sqw_tick || (int32_t)(HAL_GetTick() - next_poll) >= 0)
         {
-            Display_ShowTime(&now);                    // покаже "not responding"
-            HAL_Delay(500);
-            Clock_Init();                              // спробувати підключитись знову
-            continue;
+            sqw_tick = 0;
+
+            if (!Clock_Read(&now))
+            {
+                Display_ShowTime(&now);                // покаже "not responding"
+                HAL_Delay(500);
+                Clock_Init();                          // спробувати підключитись знову
+                continue;
+            }
+
+            if (now.sec != last_sec)
+            {
+                last_sec = now.sec;
+                Display_ShowTime(&now);
+                HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_13);  // "серцебиття" — раз на секунду
+
+                // Є SQW → наступна секунда прийде перериванням; опитування — лише запасне (1.5 с).
+                // Немає SQW → опитуємо 10 разів на секунду, як раніше.
+                next_poll = HAL_GetTick() + (sqw_seen ? 1500 : 100);
+            }
+            else
+            {
+                next_poll = HAL_GetTick() + 50;        // секунда ще не змінилась — глянути трохи згодом
+            }
         }
 
-        if (now.sec != last_sec)
-        {
-            last_sec = now.sec;
-            Display_ShowTime(&now);
-            HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_13);    // "серцебиття" — раз на секунду
-        }
-
-        HAL_Delay(100);
+        __WFI();   // "спати" до наступного переривання (SysTick кожну 1 мс або SQW) — економія енергії
     }
 }

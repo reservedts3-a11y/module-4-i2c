@@ -25,6 +25,9 @@ HAL_StatusTypeDef DS1307_Init(I2C_HandleTypeDef *hi2c, uint8_t *clock_was_stoppe
 HAL_StatusTypeDef DS1307_GetTime(DS1307_Time *t);         // прочитати час
 HAL_StatusTypeDef DS1307_SetTime(const DS1307_Time *t);   // записати час
 
+// Увімкнути на виході SQ (SQW/OUT) меандр 1 Гц — "сигнал нової секунди" для переривання STM
+HAL_StatusTypeDef DS1307_EnableSQW1Hz(void);
+
 // Заповнити час з моменту компіляції (__DATE__ / __TIME__) — щоб не вводити руками
 void DS1307_TimeFromBuild(DS1307_Time *t);
 

@@ -126,10 +126,11 @@ void SSD1306_DrawString(uint8_t x, uint8_t page, const char *s)
     }
 }
 
-void SSD1306_DrawStringScaled(uint8_t x, uint8_t y, const char *s, uint8_t scale)
+// Спільна функція для звичайного і жирного збільшеного тексту.
+// Кожен піксель шрифту малюємо квадратом scale x scale.
+// bold = 1 → кожен піксель ще й на 1 правіше: лінії стають товщими.
+static void draw_scaled(uint8_t x, uint8_t y, const char *s, uint8_t scale, uint8_t bold)
 {
-    // Кожен піксель шрифту малюємо квадратом scale x scale.
-    // Тут символ може стояти на будь-якій висоті, тому працюємо через DrawPixel.
     while (*s && x + 5 * scale <= SSD1306_WIDTH)
     {
         char c = *s++;
@@ -139,12 +140,46 @@ void SSD1306_DrawStringScaled(uint8_t x, uint8_t y, const char *s, uint8_t scale
         const uint8_t *glyph = font5x7[c - 0x20];
         for (uint8_t col = 0; col < 5; col++)            // 5 стовпчиків символу
             for (uint8_t row = 0; row < 7; row++)        // 7 пікселів у стовпчику
-                for (uint8_t dx = 0; dx < scale; dx++)   // "розтягуємо" піксель по X
-                    for (uint8_t dy = 0; dy < scale; dy++) // і по Y
-                        SSD1306_DrawPixel(x + col * scale + dx, y + row * scale + dy,
-                                          glyph[col] & (1 << row));
+            {
+                if (!(glyph[col] & (1 << row)))
+                    continue;                            // порожній піксель — нічого не малюємо
+                for (uint8_t dx = 0; dx < scale + bold; dx++)   // "розтягуємо" по X (+1 для жирного)
+                    for (uint8_t dy = 0; dy < scale; dy++)      // і по Y
+                        SSD1306_DrawPixel(x + col * scale + dx, y + row * scale + dy, 1);
+            }
         x += 6 * scale;                                  // символ + проміжок
     }
+}
+
+void SSD1306_DrawStringScaled(uint8_t x, uint8_t y, const char *s, uint8_t scale)
+{
+    draw_scaled(x, y, s, scale, 0);
+}
+
+void SSD1306_DrawStringBold(uint8_t x, uint8_t y, const char *s, uint8_t scale)
+{
+    draw_scaled(x, y, s, scale, 1);
+}
+
+void SSD1306_DrawRect(uint8_t x, uint8_t y, uint8_t w, uint8_t h)
+{
+    for (uint8_t i = 0; i < w; i++)
+    {
+        SSD1306_DrawPixel(x + i, y, 1);                  // верхня лінія
+        SSD1306_DrawPixel(x + i, y + h - 1, 1);          // нижня лінія
+    }
+    for (uint8_t j = 0; j < h; j++)
+    {
+        SSD1306_DrawPixel(x, y + j, 1);                  // ліва лінія
+        SSD1306_DrawPixel(x + w - 1, y + j, 1);          // права лінія
+    }
+}
+
+void SSD1306_FillRect(uint8_t x, uint8_t y, uint8_t w, uint8_t h)
+{
+    for (uint8_t i = 0; i < w; i++)
+        for (uint8_t j = 0; j < h; j++)
+            SSD1306_DrawPixel(x + i, y + j, 1);
 }
 
 HAL_StatusTypeDef SSD1306_Update(void)

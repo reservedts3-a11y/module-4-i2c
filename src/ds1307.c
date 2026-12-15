@@ -8,6 +8,7 @@
 //  0x04   | число               | BCD
 //  0x05   | місяць              | BCD
 //  0x06   | рік                 | BCD, лише дві цифри (00..99)
+//  0x07   | керування           | bit4 = SQWE (увімкнути меандр), bits1..0 = RS (частота)
 #include "ds1307.h"
 #include <string.h>
 
@@ -86,6 +87,15 @@ HAL_StatusTypeDef DS1307_SetTime(const DS1307_Time *t)
 
     // Записуємо всі 7 регістрів однією передачею, починаючи з 0x00
     return HAL_I2C_Mem_Write(rtc_i2c, DS1307_ADDR, 0x00, I2C_MEMADD_SIZE_8BIT, r, sizeof(r), 100);
+}
+
+HAL_StatusTypeDef DS1307_EnableSQW1Hz(void)
+{
+    // Регістр 0x07: SQWE = 1 (bit4), RS1:RS0 = 00 → 1 Гц.  0001 0000 = 0x10
+    // Інші варіанти RS: 01 = 4096 Гц, 10 = 8192 Гц, 11 = 32768 Гц.
+    // Вихід open-drain → потрібна підтяжка (у нас — внутрішня в STM).
+    uint8_t ctrl = 0x10;
+    return HAL_I2C_Mem_Write(rtc_i2c, DS1307_ADDR, 0x07, I2C_MEMADD_SIZE_8BIT, &ctrl, 1, 100);
 }
 
 void DS1307_TimeFromBuild(DS1307_Time *t)
